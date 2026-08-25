@@ -15,7 +15,7 @@ const (
 	// scatter allowance (500 counts = 90 arcsec at 20000 counts/degree).
 	// Ten counts is 1.8 arcsec at 20000 counts/degree and 0.3 arcsec at
 	// 120000 counts/degree.
-	positionPulseTolerance = int32(10)
+	positionPulseTolerance = int32(100)
 
 	// Give the drive and mechanics time to settle before PP is disabled,
 	// clamping is evaluated and FIN allows the measuring system to capture.

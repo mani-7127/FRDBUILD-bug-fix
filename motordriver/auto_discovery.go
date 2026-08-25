@@ -93,7 +93,7 @@ func IdentifyDrive(vendorID, productCode uint32) (AutoDiscoveryProfile, error) {
 
 	switch {
 	// ── 1. Panasonic MINAS A6 E-series ──────────────────────────────────
-	case vendorID == 0x0000066F && productCode == 0x60380008:
+	case vendorID == 0x0000066F && (productCode == 0x60380008 || productCode == 0x613c0017):
 		profile = AutoDiscoveryProfile{
 			DriveType:         "a6_minas",
 			AddressConfigName: "a6minas",
@@ -105,7 +105,7 @@ func IdentifyDrive(vendorID, productCode uint32) (AutoDiscoveryProfile, error) {
 	// (0x60380008). Both use the same CiA-402 profile and Go driver (A6Minas),
 	// but the BF model has different motion parameters (rpm_const, drive_x_ratio)
 	// due to its 17-bit encoder and 1:90 gearbox ratio.
-	case vendorID == 0x0000066F && productCode == 0x613c0008:
+	case vendorID == 0x0000066F && (productCode == 0x613c0008 ):
 		profile = AutoDiscoveryProfile{
 			DriveType:         "a6_minas",
 			AddressConfigName: "a6minas_bf",

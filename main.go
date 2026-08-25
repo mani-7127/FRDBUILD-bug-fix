@@ -2,7 +2,7 @@ package main
 
 /*
 #cgo CFLAGS: -g -Wall -I/opt/etherlab/include
-#cgo LDFLAGS: /home/pi/gosrc/src/EtherCAT/libethercatinterface.so
+#cgo LDFLAGS: -L/home/pi/gosrc/src/EtherCAT1 -lethercatinterface
 */
 import "C"
 import (
