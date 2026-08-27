@@ -716,6 +716,27 @@ func StartPDOCyclic(devices []*MasterDevice) error {
 
 						default:
 							// Standby / Shutdown / Multiturn reset
+							// DIAGNOSTIC: when a completed PP move hands control back to standby,
+							// report any raw 0x6064 displacement from the last commanded PP goal.
+							// Throttled to 50ms so the 1ms cyclic loop is not flooded with logs.
+							lastGoal := d.desiredTargetPosition.Load()
+							standbyActual := d.PDOPos.Load()
+							standbyDiff := int64(lastGoal) - int64(standbyActual)
+							if standbyDiff < 0 {
+								standbyDiff = -standbyDiff
+							}
+							if standbyDiff > 10 {
+								now := time.Now().UnixNano()
+								last := d.PDODebugLog.Load()
+								if now-last > int64(50*time.Millisecond) {
+									d.PDODebugLog.Store(now)
+									logger.Info(fmt.Sprintf(
+										"[PDO-STANDBY] %s sw=0x%04X mode=%d lastPPGoal=%d actual=%d diff=%d posEnabled=%v jogEnabled=%v",
+										d.Name, status, d.Driver.StandbyOpMode(), lastGoal, standbyActual, standbyDiff,
+										d.IsPosEnabled(), d.IsJogEnabled()))
+								}
+							}
+
 							if d.pdoShutdownActive.Load() || d.pdoMTResetActive.Load() || d.pdoForcedServoCycleActive.Load() {
 								C.write_u16(d.DomainPD, d.OffControlWord, C.uint16_t(0x0006))
 							} else {

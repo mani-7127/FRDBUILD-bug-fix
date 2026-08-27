@@ -15,11 +15,11 @@ const (
 	// scatter allowance (500 counts = 90 arcsec at 20000 counts/degree).
 	// Ten counts is 1.8 arcsec at 20000 counts/degree and 0.3 arcsec at
 	// 120000 counts/degree.
-	positionPulseTolerance = int32(100)
+	positionPulseTolerance = int32(10)
 
 	// Give the drive and mechanics time to settle before PP is disabled,
 	// clamping is evaluated and FIN allows the measuring system to capture.
-	positionSettleTime = 250 * time.Millisecond
+	positionSettleTime = 100 * time.Millisecond
 )
 
 // reverseDir writes the direction-reversal polarity parameter via SDO.
@@ -226,8 +226,14 @@ func hasTargetReached(masterDevice *MasterDevice) error {
 			time.Sleep(1 * time.Millisecond)
 		}
 
-		logger.Debug("[PDO-PP] drive acknowledged set-point — waiting for bit10 to clear. goal=",
-			masterDevice.desiredTargetPosition.Load(), " actual=", masterDevice.PDOPos.Load())
+		swAfterAck := uint16(masterDevice.PDOStatus.Load() & 0xFFFF)
+		logger.Info("[PP-ACK] drive=", masterDevice.Name,
+			" sw=", fmt.Sprintf("0x%04X", swAfterAck),
+			" pds=", fmt.Sprintf("0x%02X", swAfterAck&0x006F),
+			" bit10=", (swAfterAck&(1<<10)) != 0,
+			" bit12=", (swAfterAck&(1<<12)) != 0,
+			" goal=", masterDevice.desiredTargetPosition.Load(),
+			" actual=", masterDevice.PDOPos.Load())
 
 		// PHASE 1.5 — Wait for bit10 to go LOW (confirms new move started).
 		//
@@ -284,8 +290,39 @@ func hasTargetReached(masterDevice *MasterDevice) error {
 		var stableFrom time.Time
 		stableStarted := false
 
+		// Diagnostic only: periodically capture the exact CiA-402 state while
+		// waiting for completion. This does NOT change motion behaviour.
+		lastPPDiag := time.Time{}
+
 		for {
 			sw := uint16(masterDevice.PDOStatus.Load() & 0xFFFF)
+
+			if lastPPDiag.IsZero() || time.Since(lastPPDiag) >= 250*time.Millisecond {
+				goal := masterDevice.desiredTargetPosition.Load()
+				actual := masterDevice.PDOPos.Load()
+				diff := int64(goal) - int64(actual)
+				if diff < 0 {
+					diff = -diff
+				}
+
+				bit10 := (sw & (1 << 10)) != 0
+				bit12 := (sw & (1 << 12)) != 0
+				fault := (sw & (1 << 3)) != 0
+				pds := sw & 0x006F
+
+				logger.Info("[PP-TRANSITION] drive=", masterDevice.Name,
+					" sw=", fmt.Sprintf("0x%04X", sw),
+					" pds=", fmt.Sprintf("0x%02X", pds),
+					" bit10=", bit10,
+					" bit12=", bit12,
+					" fault=", fault,
+					" ppPending=", masterDevice.ppSetpointPending.Load(),
+					" goal=", goal,
+					" actual=", actual,
+					" diff=", diff)
+
+				lastPPDiag = time.Now()
+			}
 
 			// Abort immediately on drive fault (bit3)
 			if sw&bitFault != 0 {
@@ -409,10 +446,14 @@ func runPositionGoal(masterDevice *MasterDevice, goal int32, targetKind string) 
 
 	if err := hasTargetReached(masterDevice); err != nil {
 		masterDevice.EnablePosPDO(false)
-		// ADD THIS LINE: Clear the running flag so the user can press Reset!
+		// Clear the running flag so the user can press Reset.
 		notifyDriverStatus("motor_running", "false", masterDevice)
 		return err
 	}
+
+	// DIAGNOSTIC: capture the raw 0x6064 position while PP is still enabled.
+	// This proves whether the drive itself is holding the exact target before
+	// we hand control back to the standby branch. No motion behaviour is changed.
 
 	time.Sleep(positionSettleTime)
 	settledPosition := masterDevice.PDOPos.Load()
@@ -428,10 +469,12 @@ func runPositionGoal(masterDevice *MasterDevice, goal int32, targetKind string) 
 		" settleTime=", positionSettleTime)
 
 	// Disable PP mode — cyclic standby (Mode 3 vel=0) takes over on the next tick.
-	// No hardware mode switch: drive stays in Mode 3 throughout, which holds
-	// position silently via the velocity loop. No PID integrator windup, no beeping.
-	// This matches the old build's post-move procedure exactly.
+	// IMPORTANT: we now log the raw position immediately after this handoff.
+	// If the position drifts only after EnablePosPDO(false), the standby handoff
+	// is the root cause of the post-move displacement.
 	masterDevice.EnablePosPDO(false)
+	logger.Info("[POST-REACH] phase=PP_DISABLED drive=", masterDevice.Name,
+		" goal=", goal, " actual=", masterDevice.PDOPos.Load())
 
 	notifyDriverStatus("motor_running", "false", masterDevice)
 
@@ -448,4 +491,35 @@ func runPositionGoal(masterDevice *MasterDevice, goal int32, targetKind string) 
 		" goal=", goal, " final=", masterDevice.PDOPos.Load())
 
 	return nil
+}
+
+// logPostReachWindow is a temporary diagnostic helper.
+// It samples the raw PDO actual position (0x6064) and statusword after the drive
+// reports Target Reached. This lets us see exactly whether position changes while
+// PP is still active or only after control is handed to standby.
+func logPostReachWindow(masterDevice *MasterDevice, goal int32, targetKind, phase string, samples int, interval time.Duration) {
+	for i := 0; i < samples; i++ {
+		sw := uint16(masterDevice.PDOStatus.Load() & 0xFFFF)
+		actual := masterDevice.PDOPos.Load()
+		diff := int64(goal) - int64(actual)
+		if diff < 0 {
+			diff = -diff
+		}
+
+		logger.Info("[POST-REACH] phase=", phase,
+			" sample=", i,
+			" drive=", masterDevice.Name,
+			" targetKind=", targetKind,
+			" sw=", fmt.Sprintf("0x%04X", sw),
+			" pds=", fmt.Sprintf("0x%02X", sw&0x006F),
+			" bit10=", (sw&(1<<10)) != 0,
+			" bit12=", (sw&(1<<12)) != 0,
+			" posEnabled=", masterDevice.IsPosEnabled(),
+			" jogEnabled=", masterDevice.IsJogEnabled(),
+			" goal=", goal,
+			" actual=", actual,
+			" diff=", diff)
+
+		time.Sleep(interval)
+	}
 }

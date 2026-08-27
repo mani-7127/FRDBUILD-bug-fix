@@ -16,7 +16,16 @@ import (
 // on MasterDevice) instead of the old package-level aposCorrection global.
 // The global was shared — on two axes the second call overwrote the first.
 func InitAposCorrection(driveName string) {
-	// getDeviceByName does not exist in this build — inline lookup via getMasterDevices()
+	// MACHINE ZERO POLICY:
+	//
+	// The absolute encoder raw position + operator-saved HomeOffset define
+	// the machine coordinate system.
+	//
+	// Do NOT derive a new boot correction from HomingApos. HomingApos was
+	// previously saved by Zero Reference and could therefore change over
+	// time or become stale after multiturn reset.
+	//
+	// A normal reboot/reset must never shift machine zero.
 	var dev *MasterDevice
 	for _, d := range getMasterDevices() {
 		if d.Name == driveName {
@@ -24,37 +33,17 @@ func InitAposCorrection(driveName string) {
 			break
 		}
 	}
+
 	if dev == nil {
 		logger.Warn("InitAposCorrection: device not found:", driveName)
 		return
 	}
-	ds := settings.GetDriverSettings(driveName)
-	if ds.HomingApos == 0 {
-		dev.AposCorrection.Store(0)
-		logger.Info("InitAposCorrection: HomingApos not set — no correction (perform zero ref first):", driveName)
-		return
-	}
-	bootApos := int32(dev.PDOPos.Load())
-	homingApos := ds.HomingApos
-	signFlip := false
-	if (bootApos > 0) != (homingApos > 0) {
-		magRatio := float64(bootApos) / float64(homingApos)
-		if magRatio < 0 {
-			magRatio = -magRatio
-		}
-		if math.Abs(magRatio-1.0) < 0.005 {
-			signFlip = true
-		}
-	}
-	if signFlip {
-		dev.AposCorrection.Store(bootApos - homingApos)
-		logger.Info("InitAposCorrection: sign flip detected — correction applied:",
-			"drive=", driveName, "bootApos=", bootApos,
-			"HomingApos=", homingApos, "correction=", dev.AposCorrection.Load())
-	} else {
-		dev.AposCorrection.Store(0)
-		logger.Info("InitAposCorrection: no sign flip — no correction needed:", driveName)
-	}
+
+	dev.AposCorrection.Store(0)
+
+	logger.Info("[ZERO-STABILITY] Boot APOS correction disabled. ",
+		"Using raw absolute encoder + saved HomeOffset only. drive=", driveName,
+		" rawApos=", dev.PDOPos.Load())
 }
 
 /*
@@ -99,8 +88,9 @@ func nearestIntegerQuotient(numerator, denominator int64) int64 {
 // the calibrated count assigned to the destination.
 //
 // signedPath is the existing path planner's result:
-//   positive = the currently configured CW direction
-//   negative = the currently configured CCW direction
+//
+//	positive = the currently configured CW direction
+//	negative = the currently configured CCW direction
 //
 // directionalBacklash must already be zero for CW or the configured positive
 // backlash magnitude for CCW. The same compensation is included in both the
@@ -123,21 +113,33 @@ func calculateFixedAbsoluteGoal(
 	}
 
 	driverSettings := settings.GetDriverSettings(masterDevice.Name)
-	if driverSettings.HomingApos == 0 {
-		return 0, fmt.Errorf("absolute positioning requires a valid zero reference: homing_apos is 0 for %s", masterDevice.Name)
-	}
-
 	ratio := int64(masterDevice.Device.DriveXRatio)
 	if ratio <= 0 {
 		return 0, fmt.Errorf("absolute positioning requires a positive drive_x_ratio for %s", masterDevice.Name)
 	}
 	countsPerRevolution := int64(360) * ratio
-
 	currentRaw := int64(masterDevice.PDOPos.Load())
-	homeRaw := int64(driverSettings.HomingApos) + int64(masterDevice.AposCorrection.Load())
+
+	// MACHINE ZERO SOURCE OF TRUTH:
+	// HomeOffset saved from the UI is the calibrated mechanical zero.
+	//
+	// currentPosition() uses:
+	//   logical = (raw - AposCorrection - HomeOffsetCounts) / ratio
+	//
+	// Therefore the inverse transform for absolute positioning is:
+	//   rawTarget =
+	//       AposCorrection
+	//     + HomeOffsetCounts
+	//     + commandedPositionCounts
+	//
+	// HomingApos is NOT used to generate A0/A10/A90 targets.
+	homeOffsetCounts := int64(math.Round(
+		float64(driverSettings.HomingOffset) * float64(ratio),
+	))
+	coordinateZeroRaw := int64(masterDevice.AposCorrection.Load()) + homeOffsetCounts
 
 	compensatedDestination := destination + pitchError - directionalBacklash
-	canonicalTarget := homeRaw + int64(math.Round(compensatedDestination*float64(ratio)))
+	canonicalTarget := coordinateZeroRaw + int64(math.Round(compensatedDestination*float64(ratio)))
 
 	// Preserve the old path planner's CW/CCW decision. This approximate goal
 	// identifies the desired encoder revolution only; it is never sent to the
@@ -162,7 +164,9 @@ func calculateFixedAbsoluteGoal(
 	}
 
 	logger.Info("[ABS-POS] drive=", masterDevice.Name,
-		" home=", homeRaw,
+		" homeOffsetDeg=", driverSettings.HomingOffset,
+		" homeOffsetCounts=", homeOffsetCounts,
+		" coordinateZeroRaw=", coordinateZeroRaw,
 		" current=", currentRaw,
 		" destination=", destination,
 		" signedPath=", signedPath,

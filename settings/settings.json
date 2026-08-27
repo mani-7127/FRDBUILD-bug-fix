@@ -1,6 +1,6 @@
 {
 	"A": {
-		"back_lash": "0",
+		"back_lash": "0.005",
 		"binary_pos_feed": [
 			{
 				"binary": "0000",
@@ -105,9 +105,9 @@
 		"g59": 0,
 		"gear_ratio": "1:90",
 		"home_dir": 1,
-		"homing_apos": 14400025,
+		"homing_apos": -43199962,
 		"homing_done": true,
-		"homing_offset": "0",
+		"homing_offset": "1.500",
 		"jog_feed": "1",
 		"motor_dir": 0,
 		"not": "0",

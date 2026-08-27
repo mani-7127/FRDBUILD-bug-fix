@@ -7,29 +7,21 @@ import (
 	"EtherCAT/settings"
 	"fmt"
 	"math"
-	//"time"
 )
 
 // zeroRefFeed is the fixed feed rate used exclusively for zero-reference moves.
-// This is intentionally decoupled from JogFeed so the customer can freely
-// change jog speed without affecting the homing move speed.
-// Unit: same as JogFeed (multiplied by RPMConst inside setRpm to get counts/sec).
+// It is intentionally independent from JogFeed so operator jog-speed changes do
+// not change the zero-reference move speed.
 const zeroRefFeed = 10
 
-// moveToZero moves the motor to the absolute zero reference position using
-// the shortest path.
+// moveToZero moves to the fixed machine-zero encoder coordinate.
 //
-// FIX (Bug 15): The old version called configureDriver(device) immediately
-// before freeRotate.  configureDriver sends SDO initialisation sequences
-// (operating mode, gains, limits …) to the drive.  Calling it during live
-// PDO-cyclic operation is unsafe: the IgH EtherCAT master does not serialise
-// SDO requests against the cyclic send/receive, so the two can collide and
-// produce frame errors or drive faults.
-//
-// configureDriver belongs in the one-time startup sequence (InitMaster) where
-// the master has not yet been activated.  It must NOT be called from any
-// motion function.  It has been removed here; the drive is already correctly
-// configured at boot time.
+// Machine-zero policy:
+//   - HomeOffset saved by the operator is the source of truth.
+//   - Zero Reference is a MOVE to that saved zero, not a calibration action.
+//   - HomingApos is not rewritten here.
+//   - The final successful PP target remains enabled so Panasonic A6 continues
+//     actively holding the exact indexed encoder position after FIN.
 func moveToZero(device *MasterDevice) error {
 	logger.Debug("move to zero started")
 
@@ -37,58 +29,80 @@ func moveToZero(device *MasterDevice) error {
 	envSettings := settings.GetDriverSettings(device.Name)
 
 	const targetPosition = 0.0
-	notifyDriverStatus("set_backlash", fmt.Sprintf("%f", 0.0), device)
 	notifier.NotifyDestinationPosition(device.Name, float32(targetPosition))
 	notifyDriverStatus("destination_position", fmt.Sprintf("%f", targetPosition), device)
 
-	// --- RS232 PROCEDURE: choose direction using HomeDirection ---
 	degToMove := shortestPathToZero(driverStatus.currentPosition, envSettings.HomeDirection)
 	logger.Debug("zero ref degToMove (RS232 style):", degToMove)
 
-	// No configureDriver() here (your comment is correct: unsafe after activate)
-
-	// --- PDO ONLY ---
 	if !(IsPDOActive() && device.PdoPosReady) {
 		return fmt.Errorf("PDO position not ready (PdoPosReady=false). Zero reference is PDO-only in this build")
 	}
 
-	_, declampErr := hasDeclamped(device, envSettings)
-	if declampErr != nil {
-		logger.Error(declampErr)
-		return declampErr
+	// Use the EXACT SAME directional backlash state machine as normal ABS moves.
+	// This is required for mechanical repeatability: A0 and Zero Reference must
+	// take up gearbox/table play in the same way for the same travel direction.
+	direction := 1
+	if degToMove < 0 {
+		direction = -1
 	}
-	notifyDriverStatus("motor_running", "true", device)
+	notifyDriverStatusWithWait("rotation_direction", fmt.Sprintf("%d", direction), device)
 
-	// Force direction by converting "degToMove" into a relative pulse target:
-	// targetPulse = currentPulse + (degToMove * DriveXRatio)
-	currentPulse := device.PDOPos.Load() // Phase 4: read from this device's own PDO state
-	deltaPulse := int32(float64(device.Device.DriveXRatio) * degToMove)
-	targetPulse := currentPulse + deltaPulse
+	// rotation_direction updates driverStatus.backlash according to the existing
+	// RTC/FRD direction policy. Refresh after the synchronous update so Zero uses
+	// the same compensation value that A0/A30/A90 use.
+	driverStatusForCompensation := getCurrentDriverStatus(device.Device.Name)
+	backlash := driverStatusForCompensation.backlash
+	if backlash < 0 {
+		logger.Warn("[BACKLASH] negative value configured; using positive magnitude:", -backlash)
+		backlash = -backlash
+	}
+	logger.Info("[ZERO-COMP] direction=", direction,
+		" degToMove=", degToMove,
+		" backlash=", backlash)
 
-	// Fast path: already at the zero reference (delta 0) — skip the PP-mode
-	// handshake entirely.
-	//
-	// CONFIRMED ON HARDWARE via the cold-boot test: sending a redundant
-	// set-point identical to the drive's current position gets no bit-12
-	// acknowledgment (the drive has nothing new to confirm), which caused a
-	// real 2-second Phase1 handshake timeout in hasTargetReached — every
-	// time zero-reference was called while already sitting at the zero
-	// position (a completely normal case, e.g. re-homing at startup).
-	//
-	// Mirrors the same "already at target" fast-path concept already
-	// established and tested in moveMotorToDegree, simplified here since
-	// moveToZero does not participate in that function's ECS synchronization
-	// protocol (no doECSCheck/dedup-window logic applies to zero-reference).
-	if deltaPulse == 0 {
-		logger.Info("[PDO-ZERO] Already at zero reference — skipping PP handshake, saving reference directly")
-		notifyDriverStatus("motor_running", "false", device)
+	// ZERO REFERENCE IS A MOVE, NOT A CALIBRATION.
+	// Use the same fixed absolute target engine as G90 absolute positioning so
+	// repeated zero commands cannot accumulate previous positioning residuals.
+	currentPulse := device.PDOPos.Load()
+	targetPulse, targetErr := calculateFixedAbsoluteGoal(
+		device,
+		targetPosition,
+		degToMove,
+		0.0,      // zero datum: no pitch compensation
+		backlash, // SAME directional backlash rule as normal ABS positioning
+	)
+	if targetErr != nil {
+		return targetErr
+	}
 
-		aposAtZero := device.PDOPos.Load()
-		if err := settings.SaveHomingReference(device.Device.Name, aposAtZero); err != nil {
-			logger.Error("[PDO-ZERO] SaveHomingReference failed:", err)
-		} else {
-			logger.Info("HomingApos saved after zero ref (already at zero):", aposAtZero, "for driver:", device.Device.Name)
+	logger.Info("[PDO-ZERO-FIXED] current=", currentPulse,
+		" target=", targetPulse,
+		" homeOffset=", envSettings.HomingOffset,
+		" direction=", direction,
+		" backlash=", backlash)
+
+	// If PP hold from the previous successful zero/indexing move has kept us
+	// exactly on the machine-zero target, do not create a redundant new-setpoint
+	// handshake. Complete immediately while preserving the existing PP hold.
+	residual := int64(targetPulse) - int64(currentPulse)
+	if residual < 0 {
+		residual = -residual
+	}
+	if residual <= int64(positionPulseTolerance) {
+		logger.Info("[PDO-ZERO] Already at fixed machine zero — finishing immediately. target=",
+			targetPulse, " actual=", currentPulse, " residual=", residual,
+			" HomeOffset unchanged.")
+
+		// Preserve exact position regulation. If PP was not already enabled,
+		// arm the current fixed zero target without creating a motion request.
+		if !device.IsPosEnabled() {
+			if err := device.SetTargetPositionPDO(targetPulse); err == nil {
+				device.EnablePosPDO(true)
+			}
 		}
+
+		notifyDriverStatus("motor_running", "false", device)
 
 		_, clampErr := hasClamped(device, envSettings)
 		if clampErr != nil {
@@ -102,42 +116,24 @@ func moveToZero(device *MasterDevice) error {
 		return nil
 	}
 
-	// Use fixed zeroRefFeed constant — NOT envSettings.JogFeed.
-	// This keeps zero-ref speed constant regardless of what the operator
-	// sets for manual jog speed.
 	logger.Info("[PDO-ZERO] setting homing speed. zeroRefFeed:", zeroRefFeed)
 	if err := setRpm(device, zeroRefFeed); err != nil {
 		logger.Warn("[PDO-ZERO] Could not set homing speed:", err)
 	}
 
-	// Sync ramp start
-	device.currentTargetPosition.Store(currentPulse)
-	_ = device.SetTargetPositionPDO(targetPulse)
-	device.EnablePosPDO(true)
+	logger.Info("[PDO-ZERO] Moving to fixed machine-zero target. current:",
+		currentPulse, "target:", targetPulse)
 
-	logger.Info("[PDO-ZERO] CSP ramp to zero via relative pulse target. current:", currentPulse, "target:", targetPulse)
-
-	if err := hasTargetReached(device); err != nil {
-		device.EnablePosPDO(false)
-		notifyDriverStatus("motor_running", "false", device)
+	// Use the common PP executor. Its target construction is unchanged; the only
+	// new post-move behaviour is that a successful target remains held in Mode 1.
+	if err := runPositionGoal(device, targetPulse, "ZERO"); err != nil {
 		return err
 	}
 
-	device.EnablePosPDO(false)
-	notifyDriverStatus("motor_running", "false", device)
-
-	aposAtZero := device.PDOPos.Load()
-	if err := settings.SaveHomingReference(device.Device.Name, aposAtZero); err != nil {
-		logger.Error("[PDO-ZERO] SaveHomingReference failed:", err)
-	} else {
-		logger.Info("HomingApos saved after zero ref:", aposAtZero, "for driver:", device.Device.Name)
-	}
-
-	_, clampErr := hasClamped(device, envSettings)
-	if clampErr != nil {
-		logger.Error(clampErr)
-		return clampErr
-	}
+	logger.Info("[PDO-ZERO HOLD] target=", targetPulse,
+		" actual=", device.PDOPos.Load(),
+		" posEnabled=", device.IsPosEnabled(),
+		" HomeOffset unchanged")
 
 	channels.DestinationReached()
 	notifier.SocketMessage("gotozero_done", "goto zero completed")
@@ -145,10 +141,12 @@ func moveToZero(device *MasterDevice) error {
 	return nil
 }
 
-// shortestPathToZero returns the signed angular delta to reach 0° along the shortest arc.
+// shortestPathToZero returns the signed angular delta to reach 0 degrees along
+// the shortest arc. HomeDirection is used only to break an exact 180-degree tie.
 func shortestPathToZero(currentPosition float64, homeDirection int) float64 {
 	cwDeg := getPos(currentPosition, 0, true)
 	ccwDeg := getPos(currentPosition, 0, false)
+
 	switch {
 	case math.Abs(cwDeg) < math.Abs(ccwDeg):
 		return cwDeg
@@ -163,7 +161,7 @@ func shortestPathToZero(currentPosition float64, homeDirection int) float64 {
 }
 
 // getPos returns the angular distance to travel from currentPos to targetPos.
-// If clockwise is true, the result is the clockwise arc; otherwise counter-clockwise.
+// Positive is clockwise and negative is counter-clockwise.
 func getPos(currentPos float64, targetPos float64, clockwise bool) float64 {
 	currentPos = math.Mod(currentPos, 360)
 	modeDiff := math.Mod((currentPos - targetPos), 360)

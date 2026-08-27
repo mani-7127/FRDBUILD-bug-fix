@@ -458,6 +458,15 @@ func (a6 A6Minas) SetupPDO(dev *MasterDevice) error {
 		return err
 	}
 
+	// Panasonic MINAS A6 Profile Position handshake requires confirmation
+	// of the ACTIVE operation mode through 0x6061 before the master creates
+	// the 6040 bit4 new-set-point rising edge. The A6 YAML must therefore map
+	// 0x6061 as "op_mode_display" (not as padding).
+	if !dev.PdoOpModeDisplayReady {
+		return fmt.Errorf("A6Minas.SetupPDO: 0x6061 Modes of operation display must be mapped as op_mode_display for Panasonic PP handshake")
+	}
+	logger.Info("[PDO] A6: 0x6061 mode display mapped — Panasonic PP handshake verification enabled")
+
 	// ── A6-specific post-processing ──────────────────────────────────────
 	// These cannot be expressed in YAML because they involve IgH API calls
 	// that are not part of the PDO domain registration (SDO request objects,
