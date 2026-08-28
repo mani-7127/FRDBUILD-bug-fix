@@ -1,6 +1,6 @@
 {
 	"A": {
-		"back_lash": "0.005",
+		"back_lash": "0",
 		"binary_pos_feed": [
 			{
 				"binary": "0000",
@@ -94,7 +94,7 @@
 			}
 		],
 		"cl_dl": 0,
-		"cldl_timing": "3000",
+		"cldl_timing": "10000",
 		"ecs": 0,
 		"fin_signal": 1,
 		"g54": "3.14",
@@ -107,7 +107,7 @@
 		"home_dir": 1,
 		"homing_apos": -43199962,
 		"homing_done": true,
-		"homing_offset": "1.500",
+		"homing_offset": "-0.400",
 		"jog_feed": "1",
 		"motor_dir": 0,
 		"not": "0",
