@@ -6,6 +6,7 @@ import (
 	channels "EtherCAT/channels"
 	logger "EtherCAT/logger"
 	"EtherCAT/motordriver/statusnotifier"
+	"fmt"
 	"strconv"
 	"sync/atomic"
 	"time"
@@ -166,8 +167,38 @@ func listenDriverAction() {
 			FastPowerOff(device)
 
 		case channels.RESET_MULTI_TURN:
-			if err := resetMultiTurn(getMasterDevices()); err != nil {
+			device := getDeviceForAction(msg)
+			if device == nil {
+				logger.Error("[RESET_MULTI_TURN] no device available")
+				continue
+			}
+
+			logger.Info("[RESET_MULTI_TURN] requested for:", device.Name)
+			if err := resetMultiTurn([]*MasterDevice{device}); err != nil {
 				logger.Error("[RESET_MULTI_TURN] failed:", err)
+				statusnotifier.Alarm("Multi-turn reset failed: " + err.Error())
+				continue
+			}
+			finalSW := uint16(device.PDOStatus.Load() & 0xFFFF)
+			if finalSW&0x0008 == 0 {
+				// The multi-turn SDO clear succeeded AND the automatic CiA-402 fault
+				// reset cleared the fault. Clear the cached alarm used by the existing UI.
+				statusnotifier.AlarmCleared()
+				statusnotifier.SocketMessage(
+					"multiturn_reset_done",
+					"Multi-turn reset successful. Drive fault cleared.",
+				)
+				logger.Info("[RESET_MULTI_TURN] completed and fault cleared for:", device.Name,
+					fmt.Sprintf("sw=0x%04X", finalSW))
+			} else {
+				// The encoder clear itself completed, but the drive still reports Fault.
+				// Do NOT clear the alarm — the operator must still see the real fault.
+				statusnotifier.SocketMessage(
+					"multiturn_reset_done",
+					"Multi-turn reset completed, but drive fault remains. Power cycle the drive.",
+				)
+				logger.Warn("[RESET_MULTI_TURN] data clear completed but fault remains for:", device.Name,
+					fmt.Sprintf("sw=0x%04X", finalSW))
 			}
 
 		case channels.SET_WORK_OFFSET:

@@ -594,7 +594,14 @@ func a6ResetMultiTurnPDO(availableDevices []*MasterDevice) error {
 			continue
 		}
 
-		logger.Info("[MT-PDO] Starting A6 multi-turn reset (blocking SDO) for:", d.Name)
+		rawSWAtStart := uint16(d.PDOStatus.Load() & 0xFFFF)
+		rawErrAtStart := normalizeErrorCode(int(d.PDOErr.Load()))
+		wasError40 := rawErrAtStart == 40
+
+		logger.Info("[MT-PDO] Starting A6 multi-turn reset (blocking SDO) for:", d.Name,
+			"wasError40=", wasError40,
+			fmt.Sprintf("sw=0x%04X", rawSWAtStart),
+			"error=", rawErrAtStart)
 
 		// ── Phase 1: Disable servo ────────────────────────────────────────────
 		// pdoMTResetActive makes the cyclic standby branch write CW=0x0006,
@@ -607,23 +614,33 @@ func a6ResetMultiTurnPDO(availableDevices []*MasterDevice) error {
 
 		deadline := time.Now().Add(servoOffTimeout)
 		for {
-			sw := uint16(d.PDOStatus.Load()&0xFFFF) & 0x006F
-			// MUST wait for Ready To Switch On (0x0021) — power stage fully de-energized.
-			//
-			// Switched On (0x0023) is NOT sufficient. A6 returns SDO abort code
-			// 0x08000022 ("data cannot be transferred in present device state") when
-			// triggered at 0x0023 — the drive's power stage is still partially active.
-			//
-			// CW=0x0006 (Shutdown) transitions: Op Enabled → Ready To Switch On.
-			// The drive may pass briefly through 0x0023 during this transition.
-			// Accepting 0x0023 fired the SDO too early — hence the abort.
-			if sw == 0x0021 {
+			rawSW := uint16(d.PDOStatus.Load() & 0xFFFF)
+			state := rawSW & 0x006F
+			faulted := (rawSW & 0x0008) != 0
+
+			// Normal case: wait for Ready To Switch On (0x0021), where the
+			// power stage is disabled and the A6 accepts the special-function SDO.
+			if state == 0x0021 {
+				logger.Info("[MT-PDO] safe state accepted: Ready To Switch On",
+					fmt.Sprintf("sw=0x%04X", rawSW))
 				break
 			}
+
+			// Alarm 40 cold-start case: the drive is already in CiA-402 Fault.
+			// Requiring 0x0021 here creates a circular dependency because the
+			// operator needs Multi-turn Reset specifically to clear this condition.
+			// Fault means the servo power stage is not Operation Enabled, so allow
+			// the Panasonic encoder-clear sequence while Error 40 is the active error.
+			if wasError40 && faulted {
+				logger.Info("[MT-PDO] safe state accepted: Error 40 fault state",
+					fmt.Sprintf("sw=0x%04X", rawSW))
+				break
+			}
+
 			if time.Now().After(deadline) {
 				d.pdoMTResetActive.Store(false)
-				return fmt.Errorf("[MT-PDO] timeout waiting for Ready To Switch On sw=0x%04X",
-					uint16(d.PDOStatus.Load()))
+				return fmt.Errorf("[MT-PDO] timeout waiting for safe reset state sw=0x%04X error=%d",
+					rawSW, rawErrAtStart)
 			}
 			time.Sleep(pollInterval)
 		}
@@ -659,43 +676,125 @@ func a6ResetMultiTurnPDO(availableDevices []*MasterDevice) error {
 		}
 
 		for i, s := range seq {
-			// Give drive settle time before each step.
-			// Without this the A6 rejects the trigger even after function select ACK.
+			// Give drive settle time before each logical step.
+			// Without this the A6 can reject the trigger even after function select ACK.
 			time.Sleep(interStepDelay)
 
-			// Pause the cyclic task — gives this goroutine exclusive mailbox access.
-			d.SDOExclusive.Store(true)
-			time.Sleep(sdoDrainDelay) // drain any ecrt_master_receive already in flight
-
-			var abortCode C.uint32_t
-			val := C.uint32_t(s.val) // holds the value; sdo_download reads s.size bytes from it
-			rc := C.sdo_download(
-				d.Master,
-				C.uint16_t(d.Position),
-				C.uint16_t(s.addr),
-				C.uint8_t(s.sub),
-				(*C.uint8_t)(unsafe.Pointer(&val)),
-				s.size,
-				&abortCode,
-			)
-			d.SDOExclusive.Store(false)
-
-			if rc < 0 {
-				logger.Error(fmt.Sprintf(
-					"[MT-PDO] step %d FAILED: %s rc=%d abortCode=0x%08X",
-					i, s.name, int(rc), uint32(abortCode)))
-				d.pdoMTResetActive.Store(false)
-				return fmt.Errorf("[MT-PDO] step %d failed: %s rc=%d abortCode=0x%08X",
-					i, s.name, int(rc), uint32(abortCode))
+			// Hardware evidence showed a transient first-write transport failure
+			// (rc=-5 with abortCode=0) which succeeds on a second button press.
+			// Retry ONLY step 0 for that exact transport/no-abort condition so a
+			// single UI press can recover. Never retry a real Panasonic SDO abort.
+			maxAttempts := 1
+			if i == 0 {
+				maxAttempts = 3
 			}
-			logger.Info(fmt.Sprintf("[MT-PDO] step %d OK: %s", i, s.name))
+
+			for attempt := 1; attempt <= maxAttempts; attempt++ {
+				// Pause the cyclic task — gives this goroutine exclusive mailbox access.
+				d.SDOExclusive.Store(true)
+				time.Sleep(sdoDrainDelay) // drain any ecrt_master_receive already in flight
+
+				var abortCode C.uint32_t
+				val := C.uint32_t(s.val) // sdo_download reads exactly s.size bytes
+				rc := C.sdo_download(
+					d.Master,
+					C.uint16_t(d.Position),
+					C.uint16_t(s.addr),
+					C.uint8_t(s.sub),
+					(*C.uint8_t)(unsafe.Pointer(&val)),
+					s.size,
+					&abortCode,
+				)
+				d.SDOExclusive.Store(false)
+
+				if rc >= 0 {
+					if attempt > 1 {
+						logger.Info(fmt.Sprintf(
+							"[MT-PDO] step %d recovered on attempt %d/%d: %s",
+							i, attempt, maxAttempts, s.name))
+					}
+					logger.Info(fmt.Sprintf("[MT-PDO] step %d OK: %s", i, s.name))
+					break
+				}
+
+				// A non-zero abort code is a real CoE/drive rejection. Do not hide it
+				// behind transport retries.
+				if uint32(abortCode) != 0 {
+					logger.Error(fmt.Sprintf(
+						"[MT-PDO] step %d FAILED: %s rc=%d abortCode=0x%08X",
+						i, s.name, int(rc), uint32(abortCode)))
+					d.pdoMTResetActive.Store(false)
+					return fmt.Errorf("[MT-PDO] step %d failed: %s rc=%d abortCode=0x%08X",
+						i, s.name, int(rc), uint32(abortCode))
+				}
+
+				// Steps 1 and 2 are deliberately one-shot. Their idempotence has not
+				// been proven on hardware, so only the observed step-0 failure retries.
+				if i != 0 || attempt == maxAttempts {
+					logger.Error(fmt.Sprintf(
+						"[MT-PDO] step %d FAILED: %s rc=%d abortCode=0x%08X attempt=%d/%d",
+						i, s.name, int(rc), uint32(abortCode), attempt, maxAttempts))
+					d.pdoMTResetActive.Store(false)
+					return fmt.Errorf("[MT-PDO] step %d failed: %s rc=%d abortCode=0x%08X",
+						i, s.name, int(rc), uint32(abortCode))
+				}
+
+				logger.Warn(fmt.Sprintf(
+					"[MT-PDO] step 0 transient transport failure attempt %d/%d: rc=%d abortCode=0 — retrying",
+					attempt, maxAttempts, int(rc)))
+				time.Sleep(200 * time.Millisecond)
+			}
 		}
 
-		// ── Phase 3: Re-enable servo ─────────────────────────────────────────
+		// ── Phase 3: Exit MT-reset mode and automatically clear the CiA-402 fault ──
+		// The three Panasonic SDO writes above are the actual multi-turn data clear.
+		// If the drive entered this operation with Error 40 / CiA-402 Fault, perform
+		// the same PDO-safe fault-reset sequence that the normal UI Reset uses.
+		// This removes the need for the operator to press Reset after Multi-turn Reset.
 		d.pdoMTResetActive.Store(false)
-		logger.Info("[MT-PDO] Multi-turn reset complete for:", d.Name,
-			fmt.Sprintf("sw=0x%04X", uint16(d.PDOStatus.Load())),
-			"— *** POWER CYCLE THE DRIVE to take effect ***")
+		time.Sleep(100 * time.Millisecond)
+
+		swAfterClear := uint16(d.PDOStatus.Load() & 0xFFFF)
+		faultStillActive := (swAfterClear & 0x0008) != 0
+
+		if faultStillActive {
+			logger.Info("[MT-PDO] encoder clear SDO sequence completed; automatically issuing PDO fault reset for:",
+				d.Name, fmt.Sprintf("sw=0x%04X", swAfterClear))
+
+			if PDOFaultReset([]*MasterDevice{d}) {
+				// PDOFaultReset clears the fault bit and then allows the cyclic CiA-402
+				// state machine to walk the drive back toward Operation Enabled. Give
+				// it a short verification window so the log/UI result reflects reality.
+				readyDeadline := time.Now().Add(1500 * time.Millisecond)
+				for time.Now().Before(readyDeadline) {
+					sw := uint16(d.PDOStatus.Load() & 0xFFFF)
+					if (sw&0x0008) == 0 && (sw&0x006F) == 0x0027 {
+						break
+					}
+					time.Sleep(20 * time.Millisecond)
+				}
+			}
+		}
+
+		finalSW := uint16(d.PDOStatus.Load() & 0xFFFF)
+		finalFault := (finalSW & 0x0008) != 0
+		finalPDS := finalSW & 0x006F
+
+		if finalFault {
+			// Important semantic distinction: the encoder-clear SDO sequence DID
+			// succeed. Only the post-clear drive-fault recovery is incomplete.
+			logger.Warn("[MT-PDO] Multi-turn data clear completed for:", d.Name,
+				fmt.Sprintf("sw=0x%04X", finalSW),
+				"— fault still active; power cycle may be required")
+		} else if finalPDS == 0x0027 {
+			logger.Info("[MT-PDO] Multi-turn reset + automatic fault reset complete for:", d.Name,
+				fmt.Sprintf("sw=0x%04X", finalSW),
+				"— drive is Operation Enabled")
+		} else {
+			logger.Info("[MT-PDO] Multi-turn reset + automatic fault reset complete for:", d.Name,
+				fmt.Sprintf("sw=0x%04X", finalSW),
+				"— fault cleared; drive state is still settling")
+		}
 	}
 	return nil
 }

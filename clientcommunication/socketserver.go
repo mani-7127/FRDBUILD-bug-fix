@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 
 	gosocketio "github.com/graarh/golang-socketio"
 	"github.com/graarh/golang-socketio/transport"
@@ -81,29 +82,26 @@ func socketEventsCreator(server *gosocketio.Server) {
 		client := Client{Channel: c, ID: c.Id()}
 		connectedClients.Clients = append(connectedClients.Clients, client)
 
-		// Send the CURRENT alarm state to the newly connected client.
+		// CNC-style active-alarm synchronisation.
 		//
-		// ROOT CAUSE FIX: the old code sent "No Alarms" unconditionally on
-		// every connection. If the drive was faulted when the browser opened
-		// or reconnected (page refresh, network glitch), the fault alarm was
-		// overwritten and the operator had no idea the drive was in an error
-		// state. The cached state in status_notifier.go captures every alarm
-		// that has fired since boot — send that instead.
-		currentAlarm := motor.GetCurrentAlarm()
-		c.Emit("alarm_error", currentAlarm)
-		// Also push to the broadcast channel so all connected clients
-		// (including ones already open) are in sync.
-		channels.SendAlarm(currentAlarm)
-
-		// Also replay the raw numeric error code so the UI error-code panel
-		// is populated correctly on reconnect.
-		// The live path (DriverError → Alarm) sends the decoded string via
-		// "alarm_error". The raw integer is emitted here on a separate
-		// "driver_error" event so the UI can display both the text and the
-		// numeric code without having to parse the string.
-		// Only emit when non-zero — zero means no fault has occurred.
-		if errCode := motor.GetCurrentErrorCode(); errCode != 0 {
-			c.Emit("driver_error", errCode)
+		// The React UI connects while the Home screen is active, but its
+		// alarm_error listener lives inside the Stats component used by the
+		// Manual/Program/Auto screens. Therefore a single alarm emitted only
+		// at socket-connect can be missed completely. Keep the backend alarm
+		// state authoritative and replay any ACTIVE alarm for a short startup
+		// window so the UI receives it when its alarm component mounts.
+		emitCurrentAlarmToClient(c, "connect", true)
+		for _, delay := range []time.Duration{
+			1 * time.Second,
+			3 * time.Second,
+			5 * time.Second,
+			10 * time.Second,
+		} {
+			d := delay
+			go func() {
+				time.Sleep(d)
+				emitCurrentAlarmToClient(c, fmt.Sprintf("startup+%s", d), false)
+			}()
 		}
 
 		// ---- RS232: push current status to UI on connect ----
@@ -303,6 +301,38 @@ func executeProgram(fileName string) {
 	if err != nil {
 		logger.Error(err)
 		channels.SendAlarm(err.Error())
+	}
+}
+
+// emitCurrentAlarmToClient sends the backend's authoritative current alarm
+// directly to one client. When force is false, only ACTIVE alarms are replayed;
+// "No Alarms" is not spammed repeatedly. This is intentionally a direct socket
+// emit rather than channels.SendAlarm(), because replaying state must not trigger
+// stop_prog_exec side effects.
+func emitCurrentAlarmToClient(c *gosocketio.Channel, reason string, force bool) {
+	if c == nil {
+		return
+	}
+
+	alarm := motor.GetCurrentAlarm()
+	errCode := motor.GetCurrentErrorCode()
+	if alarm == "" {
+		alarm = "No Alarms"
+	}
+
+	active := errCode != 0 || !strings.HasPrefix(alarm, "No Alarms")
+	if !force && !active {
+		return
+	}
+
+	logger.Info("[ALARM-SYNC] replay to client:", c.Id(), "reason:", reason, "alarm:", alarm, "errorCode:", errCode)
+	c.Emit("alarm_error", alarm)
+
+	// Current React UI derives the displayed error number from alarm_error.
+	// Keep both legacy numeric event names for compatibility with older/newer UIs.
+	if errCode != 0 {
+		c.Emit("driver_error", errCode)
+		c.Emit("drive_error_code", map[string]int{"code": errCode})
 	}
 }
 
