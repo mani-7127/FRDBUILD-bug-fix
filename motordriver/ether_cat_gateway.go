@@ -1,8 +1,8 @@
 package motordriver
 
 /*
-#cgo CFLAGS:  -I/opt/etherlab/include -I/home/pi/gosrc/src/EtherCAT1
-#cgo LDFLAGS: -L/home/pi/gosrc/src/EtherCAT1 -lethercatinterface -L/opt/etherlab/lib -lethercat -ldl -lpthread
+#cgo CFLAGS: -I/opt/etherlab/include -I${SRCDIR}/..
+#cgo LDFLAGS: -L${SRCDIR}/.. -lethercatinterface -L/opt/etherlab/lib -lethercat -ldl -lpthread
 #include <stdlib.h>
 #include <string.h>
 #include "ethercatinterface.h"

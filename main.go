@@ -1,8 +1,8 @@
 package main
 
 /*
-#cgo CFLAGS: -g -Wall -I/opt/etherlab/include
-#cgo LDFLAGS: -L/home/pi/gosrc/src/EtherCAT1 -lethercatinterface
+#cgo CFLAGS: -g -Wall -I/opt/etherlab/include -I${SRCDIR}
+#cgo LDFLAGS: -L${SRCDIR} -lethercatinterface
 */
 import "C"
 import (

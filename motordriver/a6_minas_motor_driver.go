@@ -15,8 +15,8 @@ Key fixes vs the old version:
 **/
 
 /*
-#cgo CFLAGS: -g -Wall -I/opt/etherlab/include -I/home/pi/gosrc/src/EtherCAT1
-#cgo LDFLAGS: -L/home/pi/gosrc/src/EtherCAT1 -L/opt/etherlab/lib/ -lethercatinterface -lethercat
+#cgo CFLAGS: -g -Wall -I/opt/etherlab/include -I${SRCDIR}/..
+#cgo LDFLAGS: -L${SRCDIR}/.. -L/opt/etherlab/lib/ -lethercatinterface -lethercat
 #include "ecrt.h"
 #include "ethercatinterface.h"
 */
