@@ -32,25 +32,40 @@ func moveToZero(device *MasterDevice) error {
 	notifier.NotifyDestinationPosition(device.Name, float32(targetPosition))
 	notifyDriverStatus("destination_position", fmt.Sprintf("%f", targetPosition), device)
 
-	degToMove := shortestPathToZero(driverStatus.currentPosition, envSettings.HomeDirection)
-	logger.Debug("zero ref degToMove (RS232 style):", degToMove)
-
 	if !(IsPDOActive() && device.PdoPosReady) {
 		return fmt.Errorf("PDO position not ready (PdoPosReady=false). Zero reference is PDO-only in this build")
 	}
 
+	// Read the real motor position and convert it to the LOGICAL table position
+	// using the currently engaged backlash flank BEFORE choosing a direction.
+	// This mirrors the ABS A-command fix. In particular, a CCW-compensated zero
+	// can have raw motor position ~=359.9965 deg while logical position is 0 deg.
+	// Using raw/cached position here used to create a false +0.0035 deg reversal.
+	currentPulse := device.PDOPos.Load()
+	rawDegrees, _ := currentPosition(currentPulse, device.Device.DriveXRatio, device.Name)
+	logicalCurrent := logicalPositionForBacklash(rawDegrees, driverStatus.backlash)
+
+	degToMove := shortestPathToZero(logicalCurrent, envSettings.HomeDirection)
+	logger.Info("[ZERO-LOGICAL] rawDeg=", rawDegrees,
+		" logicalDeg=", logicalCurrent,
+		" activeBacklash=", driverStatus.backlash,
+		" flank=", driverStatus.engagedFlank,
+		" degToMove=", degToMove)
+
 	// Use the EXACT SAME directional backlash state machine as normal ABS moves.
 	// This is required for mechanical repeatability: A0 and Zero Reference must
 	// take up gearbox/table play in the same way for the same travel direction.
-	direction := 1
-	if degToMove < 0 {
-		direction = -1
+	direction := driverStatus.direction
+	if math.Abs(degToMove) >= 1e-9 {
+		direction = 1
+		if degToMove < 0 {
+			direction = -1
+		}
+		notifyDriverStatusWithWait("rotation_direction", fmt.Sprintf("%d", direction), device)
 	}
-	notifyDriverStatusWithWait("rotation_direction", fmt.Sprintf("%d", direction), device)
 
-	// rotation_direction updates driverStatus.backlash according to the existing
-	// RTC/FRD direction policy. Refresh after the synchronous update so Zero uses
-	// the same compensation value that A0/A30/A90 use.
+	// Refresh the stateful flank/offset selected above. If this is already at
+	// zero, the existing flank is preserved and no artificial reversal occurs.
 	driverStatusForCompensation := getCurrentDriverStatus(device.Device.Name)
 	backlash := driverStatusForCompensation.backlash
 	if backlash < 0 {
@@ -64,13 +79,12 @@ func moveToZero(device *MasterDevice) error {
 	// ZERO REFERENCE IS A MOVE, NOT A CALIBRATION.
 	// Use the same fixed absolute target engine as G90 absolute positioning so
 	// repeated zero commands cannot accumulate previous positioning residuals.
-	currentPulse := device.PDOPos.Load()
 	targetPulse, targetErr := calculateFixedAbsoluteGoal(
 		device,
 		targetPosition,
 		degToMove,
 		0.0,      // zero datum: no pitch compensation
-		backlash, // SAME directional backlash rule as normal ABS positioning
+		backlash, // active stateful flank offset; changes only on reversal
 	)
 	if targetErr != nil {
 		return targetErr

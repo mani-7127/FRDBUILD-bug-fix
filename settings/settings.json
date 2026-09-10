@@ -1,6 +1,6 @@
 {
 	"A": {
-		"back_lash": "0",
+		"back_lash": "0.0037",
 		"binary_pos_feed": [
 			{
 				"binary": "0000",
@@ -95,7 +95,7 @@
 		],
 		"cl_dl": 0,
 		"cldl_timing": "10000",
-		"ecs": 0,
+		"ecs": 1,
 		"fin_signal": 1,
 		"g54": "3.14",
 		"g55": 0,
@@ -107,9 +107,9 @@
 		"home_dir": 1,
 		"homing_apos": -43199962,
 		"homing_done": true,
-		"homing_offset": "-0.400",
+		"homing_offset": "2",
 		"jog_feed": "1",
-		"motor_dir": 0,
+		"motor_dir": 1,
 		"not": "0",
 		"pitch_error": [
 			"0",
@@ -150,7 +150,7 @@
 			0
 		],
 		"pot": "0",
-		"timing": "500",
+		"timing": "300",
 		"work_offset": 0
 	}
 }

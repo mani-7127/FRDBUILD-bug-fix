@@ -18,8 +18,9 @@ type driverCurrentStatus struct {
 	mode                string //ABS or REL (absolute or relative mode)
 	shortestPathEnabled bool
 	destinationPosition float64
-	direction           int //rotation direction -1 anti clockwise 1 clock wise
-	backlash            float64
+	direction           int     //rotation direction -1 anti clockwise 1 clock wise
+	backlash            float64 // active logical->physical offset magnitude for current engaged flank
+	engagedFlank        int     // +1 CW, -1 CCW, 0 unknown/not established
 	workOffset          float64
 	potNotExceeded      bool
 	potExceeded         bool
@@ -36,8 +37,17 @@ func (d *driverCurrentStatus) reset() {
 	d.mode = "ABS"
 	d.shortestPathEnabled = false
 	d.destinationPosition = -1
-	// d.direction = 1
-	d.backlash = 0
+
+	// IMPORTANT: a software Reset does not physically move the gearbox/table.
+	// Preserve direction, engagedFlank and active backlash across Reset so the
+	// logical-to-physical coordinate relationship remains valid. Clearing these
+	// values made the next Zero Reference reinterpret a compensated zero as a
+	// new reversal and command an unnecessary ~backlash-sized correction move.
+	//
+	// Do NOT persist this state to settings.json; it is runtime mechanical state.
+	// A cold application start still begins with the zero-value/unknown flank.
+	// d.direction, d.backlash and d.engagedFlank intentionally remain unchanged.
+
 	d.workOffset = 0
 	d.isMotorRunning = false
 
@@ -231,28 +241,49 @@ func listenDriverStatus() {
 			logger.Trace("reset driver status")
 		case "rotation_direction":
 			driverStatusDir := getCurrentDriverStatus(msg.DriveName)
-			dir, _ := strconv.ParseInt(msg.Data, 10, 32)
-			if driverStatusDir.direction != int(dir) {
+			parsedDir, _ := strconv.ParseInt(msg.Data, 10, 32)
+			newDir := 1
+			if parsedDir < 0 {
+				newDir = -1
+			}
+
+			if driverStatusDir.direction != newDir {
 				driverStatusDir.potNotExceeded = false
 			}
-			driverStatusDir.backlash = 0
-			//current dir is CW but new dir is counter clockwise, so apply backlash
-			if driverStatusDir.direction > 0 && dir <= 0 {
-				driverStatusDir.backlash = driverStatusDir.backlashInSetting
+
+			// Stateful backlash model:
+			//   CW flank  => active offset 0
+			//   CCW flank => active offset BackLash
+			// The active offset changes ONLY when the engaged mechanical flank changes.
+			// Continuing in the same direction keeps the existing offset; it is not
+			// accumulated or re-applied as an extra incremental move.
+			if driverStatusDir.engagedFlank == 0 {
+				driverStatusDir.engagedFlank = newDir
+				if newDir < 0 {
+					driverStatusDir.backlash = driverStatusDir.backlashInSetting
+				} else {
+					driverStatusDir.backlash = 0
+				}
+				logger.Info("[BACKLASH-STATE] initial flank established drive=", msg.DriveName,
+					" flank=", newDir, " activeBacklash=", driverStatusDir.backlash)
+			} else if newDir != driverStatusDir.engagedFlank {
+				oldFlank := driverStatusDir.engagedFlank
+				oldBacklash := driverStatusDir.backlash
+				driverStatusDir.engagedFlank = newDir
+				if newDir < 0 {
+					driverStatusDir.backlash = driverStatusDir.backlashInSetting
+				} else {
+					driverStatusDir.backlash = 0
+				}
+				logger.Info("[BACKLASH-STATE] REVERSAL drive=", msg.DriveName,
+					" oldFlank=", oldFlank, " newFlank=", newDir,
+					" oldBacklash=", oldBacklash, " newBacklash=", driverStatusDir.backlash)
+			} else {
+				logger.Debug("[BACKLASH-STATE] same flank drive=", msg.DriveName,
+					" flank=", newDir, " activeBacklash=", driverStatusDir.backlash)
 			}
-			//driver continue moving to CCW, set backlash to set value.
-			//As per Dinesh response on Sept-25-2021 in google chat
-			/*
-				As per the mechanical change the backlash will be applicable for the first position when direction changes from CW to CCW  but for the electrical calculation, for every position the backlash value should be consider when running in CCW direction. since we are getting feed back from absolute encoder. Calculation: 1. Clockwise position = Destination + pitch error (cumulative value), 2. Counter clockwise position = Destination + Pitch error (Cumulative value) + Backlash.
-			*/
-			if driverStatusDir.direction <= 0 && dir <= 0 {
-				driverStatusDir.backlash = driverStatusDir.backlashInSetting
-			}
-			// //driver moving to CW from CCW, set backlash to 0
-			// if driverStatus.direction < 0 && dir > 0 {
-			// 	driverStatus.backlash = 0
-			// }
-			driverStatusDir.direction = int(dir)
+
+			driverStatusDir.direction = newDir
 			setCurrentDriverStatus(msg.DriveName, driverStatusDir)
 			doneDriveStatusUpdate()
 		case "set_backlash":

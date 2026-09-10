@@ -120,11 +120,12 @@ func TestCalculateFixedAbsoluteGoal_CWAndCCWSelectEquivalentRevolutions(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	// 300 degrees on the previous revolution, shifted -0.003 degrees
-	// for the configured CCW backlash compensation.
-	wantCCW := int64(home) + int64(math.Round((300.0-0.003)*float64(ratio))) - 360*int64(ratio)
+	// Backlash state must NOT change the absolute coordinate. The CCW path
+	// selects the previous equivalent revolution, but the within-revolution
+	// coordinate remains exactly 300 degrees.
+	wantCCW := int64(home) + 300*int64(ratio) - 360*int64(ratio)
 	if int64(ccwGoal) != wantCCW {
-		t.Fatalf("CCW goal = %d, want %d", ccwGoal, wantCCW)
+		t.Fatalf("CCW goal = %d, want canonical coordinate %d", ccwGoal, wantCCW)
 	}
 }
 

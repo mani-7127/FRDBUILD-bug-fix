@@ -159,9 +159,27 @@ func pollDrivePositionProcess(device *MasterDevice, stop <-chan struct{}) {
 		// Convert raw encoder counts to degrees.
 		curPos, posWithErrCorrection := currentPosition(rawPulses, device.Device.DriveXRatio, device.Name)
 
-		// Apply pitch error, backlash and work offset for the UI display value.
+		// Convert motor-side feedback back to the logical table coordinate.
+		// When the CCW flank is active the motor target is shifted by -backlash,
+		// so add the active offset back exactly once for logical/UI feedback.
+		// Raw 0x6064 remains available in rawPulses for diagnostics.
+		logicalPos := curPos + driverStatus.backlash
+		logicalPosWithCorrection := posWithErrCorrection + driverStatus.backlash
+		if logicalPos >= 360 {
+			logicalPos -= 360
+		}
+		if logicalPos < 0 {
+			logicalPos += 360
+		}
+		if logicalPosWithCorrection >= 360 {
+			logicalPosWithCorrection -= 360
+		}
+		if logicalPosWithCorrection < 0 {
+			logicalPosWithCorrection += 360
+		}
+
 		pitchError := getPitchError(device.Name, driverStatus.destinationPosition)
-		displayPos := (posWithErrCorrection - pitchError) + driverStatus.backlash - driverStatus.workOffset
+		displayPos := (logicalPosWithCorrection - pitchError) - driverStatus.workOffset
 
 		// Normalise to [0, 360).
 		if displayPos >= 359.999 {
@@ -176,11 +194,11 @@ func pollDrivePositionProcess(device *MasterDevice, stop <-chan struct{}) {
 		}
 
 		// Update internal status keeper with the raw degree position.
-		currentDriverPosition(device, curPos)
+		currentDriverPosition(device, logicalPos)
 
 		// Software safety limit check.
 		driverSettings := settings.GetDriverSettings(device.Name)
-		checkPotNotLimit(curPos, device, driverSettings, driverStatus)
+		checkPotNotLimit(logicalPos, device, driverSettings, driverStatus)
 
 		// 50 ms is plenty when PDO already updates the buffer at 10 ms.
 		time.Sleep(50 * time.Millisecond)

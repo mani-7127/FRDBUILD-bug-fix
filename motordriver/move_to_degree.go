@@ -85,6 +85,13 @@ func moveMotorToDegree(device *MasterDevice, degreeToRotate float64) error {
 	// FIX: Bypass the asynchronous Go channel cache.
 	// Read true position synchronously from the EtherCAT buffer to prevent skipped lines.
 	truePos := ReadActualPositionFromDrive(device.Name)
+	if driverStatus.mode == "ABS" {
+		// ABS decisions must use the logical table coordinate, not the raw
+		// motor-side coordinate. On the CCW flank the motor is intentionally
+		// shifted by the active backlash offset, so raw 359.996 can already be
+		// logical A0. Using raw feedback here creates a fake reversal on A0->A0.
+		truePos = ReadLogicalPositionFromDrive(device.Name)
+	}
 	driverStatus.currentPosition = truePos
 	if driverStatus.potNotExceeded {
 		logger.Error("pot/not exceeded, exiting from move command")
@@ -129,8 +136,14 @@ func moveMotorToDegree(device *MasterDevice, degreeToRotate float64) error {
 
 	// Refresh status after ECS latency
 	driverStatusAfterECS := getCurrentDriverStatus(device.Device.Name)
-	// FIX: Ensure the post-ECS status also uses the true hardware position
-	driverStatusAfterECS.currentPosition = ReadActualPositionFromDrive(device.Name)
+	// Refresh from hardware after ECS. ABS mode must compare the requested
+	// destination against the logical table coordinate after active backlash
+	// compensation; REL mode keeps the raw motor-side degree behavior.
+	if driverStatusAfterECS.mode == "ABS" {
+		driverStatusAfterECS.currentPosition = ReadLogicalPositionFromDrive(device.Name)
+	} else {
+		driverStatusAfterECS.currentPosition = ReadActualPositionFromDrive(device.Name)
+	}
 
 	// ----------------------------------------------------------
 	// ABS fast-path: already at target, no motion needed
@@ -138,10 +151,10 @@ func moveMotorToDegree(device *MasterDevice, degreeToRotate float64) error {
 	if driverStatusAfterECS.mode == "ABS" &&
 		driverStatusAfterECS.currentPosition == destination {
 
-		// Double-check to guard against a stale cache read
-		//recheck := getCurrentDriverStatus(device.Device.Name)
-		// FIX: Check against hardware, not the async cache again
-		trueRecheckPos := ReadActualPositionFromDrive(device.Name)
+		// Double-check against hardware, but still in LOGICAL coordinates.
+		// This is the critical A0->A0 guard: do not change backlash flank
+		// merely because the motor raw position carries the active offset.
+		trueRecheckPos := ReadLogicalPositionFromDrive(device.Name)
 		if trueRecheckPos == destination {
 
 			// ----------------------------------------------------------
@@ -199,11 +212,12 @@ func moveMotorToDegree(device *MasterDevice, degreeToRotate float64) error {
 	// ----------------------------------------------------------
 	// Set direction and store destination
 	// ----------------------------------------------------------
+	previousBacklash := driverStatusAfterECS.backlash
 	setDirection(device, driverStatusAfterECS, moveToPos)
 	notifyDriverStatus("destination_position", fmt.Sprintf("%f", destination), device)
 
-	// setDirection updates the status keeper. Refresh it before reading
-	// backlash so this movement uses the current direction's compensation.
+	// setDirection updates the stateful engaged-flank model. ABS moves use the
+	// active flank offset; REL moves use only the CHANGE in offset on reversal.
 	driverStatusForCompensation := getCurrentDriverStatus(device.Device.Name)
 	backlash := driverStatusForCompensation.backlash
 	if backlash < 0 {
@@ -211,10 +225,14 @@ func moveMotorToDegree(device *MasterDevice, degreeToRotate float64) error {
 		backlash = -backlash
 	}
 	pitchErr := getPitchError(device.Name, destination)
-	moveToWithComp := moveToPos + pitchErr - backlash
+	backlashDelta := backlash - previousBacklash
+	moveToWithComp := moveToPos + pitchErr - backlashDelta
 	logger.Info("[POSITION-COMP] direction=", driverStatusForCompensation.direction,
-		" path=", moveToPos, " pitch=", pitchErr, " backlash=", backlash,
-		" command=", moveToWithComp)
+		" path=", moveToPos, " pitch=", pitchErr,
+		" previousBacklash=", previousBacklash,
+		" activeBacklash=", backlash,
+		" backlashDelta=", backlashDelta,
+		" relCommand=", moveToWithComp)
 
 	clearTargetReached(device)
 
@@ -313,6 +331,10 @@ func stepMode(masterDevice *MasterDevice, valueInDegreeToAdd float64) error {
 // ----------------------------------------------------------
 
 func setDirection(device *MasterDevice, driverStatus driverCurrentStatus, degreeToRotate float64) {
+	// A zero-distance command must not flip the engaged backlash flank.
+	if math.Abs(degreeToRotate) < 1e-9 {
+		return
+	}
 	if !driverStatus.shortestPathEnabled {
 		notifyDriverStatusWithWait("rotation_direction", "1", device)
 		return
@@ -360,10 +382,12 @@ func RefreshCurrentPosition() {
 			rawPulses = val
 		}
 
-		degrees, _ := currentPosition(rawPulses, dev.Device.DriveXRatio, dev.Name)
-		currentDriverPosition(dev, degrees)
-		logger.Info(fmt.Sprintf("[SYNC] Position refreshed to %.3f° (raw: %d) for drive %s",
-			degrees, rawPulses, dev.Name))
+		rawDegrees, _ := currentPosition(rawPulses, dev.Device.DriveXRatio, dev.Name)
+		status := getCurrentDriverStatus(dev.Name)
+		logicalDegrees := logicalPositionForBacklash(rawDegrees, status.backlash)
+		currentDriverPosition(dev, logicalDegrees)
+		logger.Info(fmt.Sprintf("[SYNC] Position refreshed to %.3f° logical (rawDeg: %.3f raw: %d backlash: %.4f) for drive %s",
+			logicalDegrees, rawDegrees, rawPulses, status.backlash, dev.Name))
 	}
 }
 
@@ -393,4 +417,34 @@ func ReadActualPositionFromDrive(driveName string) float64 {
 	}
 	// Last resort: return cached value
 	return getCurrentDriverStatus(driveName).currentPosition
+}
+
+// logicalPositionForBacklash converts the motor-side degree value into the
+// logical table coordinate represented by the current engaged backlash flank.
+//
+// CW flank:  activeBacklash = 0
+// CCW flank: motor physical target = logical target - activeBacklash
+// Therefore feedback conversion is logical = rawMotor + activeBacklash.
+//
+// Keeping this conversion in one helper prevents ABS direction selection from
+// mistaking the intentional motor-side backlash offset for a real table error.
+func logicalPositionForBacklash(rawDegrees, activeBacklash float64) float64 {
+	logical := math.Mod(rawDegrees+activeBacklash, 360.0)
+	if logical < 0 {
+		logical += 360.0
+	}
+	// Match the existing RTC position convention around the 0/360 boundary.
+	if logical >= 359.999 {
+		logical = 0
+	}
+	return math.Round(logical*1000) / 1000
+}
+
+// ReadLogicalPositionFromDrive returns the current table/logical coordinate
+// directly from live drive feedback plus the CURRENT active backlash state.
+// It does not change direction or backlash state.
+func ReadLogicalPositionFromDrive(driveName string) float64 {
+	rawDegrees := ReadActualPositionFromDrive(driveName)
+	status := getCurrentDriverStatus(driveName)
+	return logicalPositionForBacklash(rawDegrees, status.backlash)
 }

@@ -76,11 +76,9 @@ func ManualJog(masterDevice *MasterDevice, direction int) error {
 	// jogged in the opposite direction, leaving gear play untaken.
 	//
 	// FIX: Send rotation_direction with the real jog direction. The existing state
-	// machine in driver_status_keeper.go handles all four cases correctly:
-	//   CW  → CCW : backlash = backlashInSetting  (direction reversal, take up play)
-	//   CCW → CCW : backlash = backlashInSetting  (continuing CCW, always compensate)
-	//   CW  → CW  : backlash = 0                  (same direction, no play)
-	//   CCW → CW  : backlash = 0                  (reversing back, drive takes its own)
+	// machine in driver_status_keeper.go tracks the engaged mechanical flank.
+	// The active offset changes only on a real reversal and is then retained
+	// while motion continues on that same flank.
 	//
 	// After jog ends, driverStatus.direction holds the actual last direction of
 	// travel. The next programmatic setDirection() call will compare correctly

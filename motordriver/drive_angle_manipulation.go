@@ -17,15 +17,15 @@ import (
 // The global was shared — on two axes the second call overwrote the first.
 func InitAposCorrection(driveName string) {
 	// MACHINE ZERO POLICY:
+	//   - HomeOffset remains the ONLY machine-zero calibration.
+	//   - HomingApos is used here ONLY as a boot-time sign-continuity anchor.
+	//   - Zero Reference must not rewrite HomeOffset or HomingApos for this logic.
 	//
-	// The absolute encoder raw position + operator-saved HomeOffset define
-	// the machine coordinate system.
-	//
-	// Do NOT derive a new boot correction from HomingApos. HomingApos was
-	// previously saved by Zero Reference and could therefore change over
-	// time or become stale after multiturn reset.
-	//
-	// A normal reboot/reset must never shift machine zero.
+	// Panasonic absolute position can occasionally reappear with essentially the
+	// same magnitude but the opposite signed int32 representation after a cold
+	// start. When that very specific pattern is seen, AposCorrection normalizes
+	// the raw PDO value back to the previously known sign without changing the
+	// calibrated machine zero.
 	var dev *MasterDevice
 	for _, d := range getMasterDevices() {
 		if d.Name == driveName {
@@ -35,15 +35,51 @@ func InitAposCorrection(driveName string) {
 	}
 
 	if dev == nil {
-		logger.Warn("InitAposCorrection: device not found:", driveName)
+		logger.Warn("[APOS-SIGN] device not found: ", driveName)
+		return
+	}
+
+	ds := settings.GetDriverSettings(driveName)
+	bootApos := int32(dev.PDOPos.Load())
+	referenceApos := ds.HomingApos
+
+	// No trusted historical reference: keep raw encoder coordinates untouched.
+	if referenceApos == 0 || bootApos == 0 {
+		dev.AposCorrection.Store(0)
+		logger.Info("[APOS-SIGN] no usable sign reference; correction=0 drive=", driveName,
+			" bootApos=", bootApos, " referenceApos=", referenceApos)
+		return
+	}
+
+	// Only classify a sign flip when:
+	//   1. signs are opposite, AND
+	//   2. magnitudes agree within 0.5%.
+	// This deliberately rejects arbitrary multiturn-reset jumps.
+	oppositeSign := (bootApos > 0) != (referenceApos > 0)
+	bootMag := math.Abs(float64(bootApos))
+	refMag := math.Abs(float64(referenceApos))
+	magnitudeError := math.Abs(bootMag-refMag) / refMag
+
+	if oppositeSign && magnitudeError < 0.005 {
+		// Store the delta with int32 wrap semantics. currentPosition() subtracts
+		// this as int32, reconstructing the reference-signed coordinate exactly
+		// in the same 32-bit position domain used by 0x6064.
+		correction := bootApos - referenceApos
+		dev.AposCorrection.Store(correction)
+		logger.Warn("[APOS-SIGN] SIGN FLIP detected; boot continuity correction applied. drive=", driveName,
+			" bootApos=", bootApos,
+			" referenceApos=", referenceApos,
+			" magnitudeError=", magnitudeError,
+			" correction=", correction)
 		return
 	}
 
 	dev.AposCorrection.Store(0)
-
-	logger.Info("[ZERO-STABILITY] Boot APOS correction disabled. ",
-		"Using raw absolute encoder + saved HomeOffset only. drive=", driveName,
-		" rawApos=", dev.PDOPos.Load())
+	logger.Info("[APOS-SIGN] no sign flip; correction=0 drive=", driveName,
+		" bootApos=", bootApos,
+		" referenceApos=", referenceApos,
+		" oppositeSign=", oppositeSign,
+		" magnitudeError=", magnitudeError)
 }
 
 /*
@@ -92,9 +128,10 @@ func nearestIntegerQuotient(numerator, denominator int64) int64 {
 //	positive = the currently configured CW direction
 //	negative = the currently configured CCW direction
 //
-// directionalBacklash must already be zero for CW or the configured positive
-// backlash magnitude for CCW. The same compensation is included in both the
-// canonical target and the approximate path target, so it is applied once.
+// directionalBacklash is the ACTIVE flank offset selected by the stateful
+// backlash state machine. The logical coordinate remains canonical; only the
+// motor-side physical target changes between mechanical flanks. The offset is
+// NOT accumulated on every move. It changes only when the engaged flank changes.
 func calculateFixedAbsoluteGoal(
 	masterDevice *MasterDevice,
 	destination float64,
@@ -118,66 +155,84 @@ func calculateFixedAbsoluteGoal(
 		return 0, fmt.Errorf("absolute positioning requires a positive drive_x_ratio for %s", masterDevice.Name)
 	}
 	countsPerRevolution := int64(360) * ratio
-	currentRaw := int64(masterDevice.PDOPos.Load())
+
+	// IMPORTANT: all absolute-angle/revolution math is done in the normalized
+	// (reference-sign) encoder domain. AposCorrection is only the reversible
+	// translation between the drive's current raw int32 representation and this
+	// normalized domain.
+	currentRaw32 := int32(masterDevice.PDOPos.Load())
+	correction := masterDevice.AposCorrection.Load()
+	currentNormalized32 := currentRaw32 - correction // intentional int32 wrap
+	currentNormalized := int64(currentNormalized32)
 
 	// MACHINE ZERO SOURCE OF TRUTH:
-	// HomeOffset saved from the UI is the calibrated mechanical zero.
-	//
-	// currentPosition() uses:
-	//   logical = (raw - AposCorrection - HomeOffsetCounts) / ratio
-	//
-	// Therefore the inverse transform for absolute positioning is:
-	//   rawTarget =
-	//       AposCorrection
-	//     + HomeOffsetCounts
-	//     + commandedPositionCounts
-	//
-	// HomingApos is NOT used to generate A0/A10/A90 targets.
+	// HomeOffset remains the calibrated mechanical zero. HomingApos is NOT used
+	// to generate A0/A10/A90 targets; it is only a boot sign-continuity anchor
+	// inside InitAposCorrection().
 	homeOffsetCounts := int64(math.Round(
 		float64(driverSettings.HomingOffset) * float64(ratio),
 	))
-	coordinateZeroRaw := int64(masterDevice.AposCorrection.Load()) + homeOffsetCounts
 
-	compensatedDestination := destination + pitchError - directionalBacklash
-	canonicalTarget := coordinateZeroRaw + int64(math.Round(compensatedDestination*float64(ratio)))
+	canonicalDestination := destination + pitchError
+	logicalCanonical := homeOffsetCounts + int64(math.Round(canonicalDestination*float64(ratio)))
 
-	// Preserve the old path planner's CW/CCW decision. This approximate goal
-	// identifies the desired encoder revolution only; it is never sent to the
-	// drive. The final goal always comes from homeRaw + calibrated offset.
-	compensatedPath := signedPath + pitchError - directionalBacklash
-	approximateGoal := currentRaw + int64(math.Round(compensatedPath*float64(ratio)))
+	// Stateful reversal-only backlash remains exactly as before, but is applied
+	// in the normalized encoder domain. Same flank => same physical target.
+	backlashCounts := int64(math.Round(directionalBacklash * float64(ratio)))
+	physicalCanonicalNormalized := logicalCanonical - backlashCounts
+
+	approximateGoalNormalized := currentNormalized + int64(math.Round((signedPath+pitchError)*float64(ratio)))
 	revolution := nearestIntegerQuotient(
-		approximateGoal-canonicalTarget,
+		approximateGoalNormalized-physicalCanonicalNormalized,
 		countsPerRevolution,
 	)
-	absoluteGoal := canonicalTarget + revolution*countsPerRevolution
+	normalizedGoal := physicalCanonicalNormalized + revolution*countsPerRevolution
+	if signedPath > 0 && normalizedGoal < currentNormalized {
+		normalizedGoal += countsPerRevolution
+		revolution++
+	} else if signedPath < 0 && normalizedGoal > currentNormalized {
+		normalizedGoal -= countsPerRevolution
+		revolution--
+	}
 
 	const (
 		minInt32Target = int64(-1 << 31)
 		maxInt32Target = int64(1<<31 - 1)
 	)
-	if absoluteGoal < minInt32Target || absoluteGoal > maxInt32Target {
+	if normalizedGoal < minInt32Target || normalizedGoal > maxInt32Target {
 		return 0, fmt.Errorf(
-			"absolute target overflow for %s: goal=%d allowed=[%d,%d]",
-			masterDevice.Name, absoluteGoal, minInt32Target, maxInt32Target,
+			"absolute normalized target overflow for %s: goal=%d allowed=[%d,%d]",
+			masterDevice.Name, normalizedGoal, minInt32Target, maxInt32Target,
 		)
 	}
+
+	// Translate the normalized target back into the drive's CURRENT raw signed
+	// int32 representation. This is the exact inverse of currentPosition():
+	//   normalized = raw - correction
+	//   raw        = normalized + correction
+	// Both operations intentionally use int32 wrap semantics.
+	rawGoal := int32(normalizedGoal) + correction
+	rawDelta := int64(rawGoal) - int64(currentRaw32)
 
 	logger.Info("[ABS-POS] drive=", masterDevice.Name,
 		" homeOffsetDeg=", driverSettings.HomingOffset,
 		" homeOffsetCounts=", homeOffsetCounts,
-		" coordinateZeroRaw=", coordinateZeroRaw,
-		" current=", currentRaw,
+		" currentRaw=", currentRaw32,
+		" currentNormalized=", currentNormalized32,
+		" aposCorrection=", correction,
 		" destination=", destination,
 		" signedPath=", signedPath,
 		" pitch=", pitchError,
-		" backlash=", directionalBacklash,
-		" canonical=", canonicalTarget,
+		" backlashState=", directionalBacklash,
+		" backlashCounts=", backlashCounts,
+		" logicalCanonical=", logicalCanonical,
+		" physicalCanonicalNormalized=", physicalCanonicalNormalized,
 		" revolution=", revolution,
-		" goal=", absoluteGoal,
-		" delta=", absoluteGoal-currentRaw)
+		" normalizedGoal=", normalizedGoal,
+		" rawGoal=", rawGoal,
+		" rawDelta=", rawDelta)
 
-	return int32(absoluteGoal), nil
+	return rawGoal, nil
 }
 
 /*
